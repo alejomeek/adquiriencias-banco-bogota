@@ -515,8 +515,9 @@ def render_ventas(base_dir):
 _base_dir = os.path.dirname(os.path.abspath(__file__))
 
 with st.sidebar:
-    st.image(os.path.join(_base_dir, "logo_transparente.png"), use_container_width=True) \
-        if os.path.exists(os.path.join(_base_dir, "logo_transparente.png")) else None
+    _logo_sidebar = os.path.join(_base_dir, "logo_transparente.png")
+    if os.path.exists(_logo_sidebar):
+        st.image(_logo_sidebar, use_container_width=True)
 
     st.markdown("## Módulos")
     modulo = st.radio(
