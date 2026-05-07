@@ -393,28 +393,18 @@ def ventas_process(df_dian):
     siigo_df = pd.DataFrame(rows, columns=SIIGO_COLS)
     return df, siigo_df
 
-def ventas_generate_excel(df_dian, siigo_df):
+BATCH_SIZE = 500
+
+def ventas_generate_excel(siigo_df):
     wb = Workbook()
     total_fill = PatternFill("solid", start_color=BLUE_LIGHT, end_color=BLUE_LIGHT)
 
-    # Sheet 1 – data_cruda DIAN
-    ws1 = wb.active
-    ws1.title = "data_cruda_dian"
-    ws1.freeze_panes = "A2"
-    headers = df_dian.columns.tolist()
-    for ci, h in enumerate(headers, 1):
-        _header_style(ws1.cell(row=1, column=ci, value=h))
-        ws1.column_dimensions[get_column_letter(ci)].width = max(len(str(h)) + 2, 14)
-    for ri, row in enumerate(df_dian.itertuples(index=False), 2):
-        for ci, val in enumerate(row, 1):
-            _body_style(ws1.cell(row=ri, column=ci, value=val))
-
-    # Sheet 2 – ventas_siigo
-    ws2 = wb.create_sheet("ventas_siigo")
-    ws2.freeze_panes = "A2"
+    ws = wb.active
+    ws.title = "ventas_siigo"
+    ws.freeze_panes = "A2"
     for ci, h in enumerate(SIIGO_COLS, 1):
-        _header_style(ws2.cell(row=1, column=ci, value=h))
-        ws2.column_dimensions[get_column_letter(ci)].width = max(len(h) + 2, 16)
+        _header_style(ws.cell(row=1, column=ci, value=h))
+        ws.column_dimensions[get_column_letter(ci)].width = max(len(h) + 2, 16)
 
     money_ci = {SIIGO_COLS.index("Valor unitario") + 1,
                 SIIGO_COLS.index("Valor Forma de Pago") + 1}
@@ -422,7 +412,7 @@ def ventas_generate_excel(df_dian, siigo_df):
     for ri, row in enumerate(siigo_df.itertuples(index=False), 2):
         for ci in range(1, len(SIIGO_COLS) + 1):
             val = row[ci - 1]
-            cell = ws2.cell(row=ri, column=ci, value=val)
+            cell = ws.cell(row=ri, column=ci, value=val)
             if ci in money_ci and val is not None:
                 _money(cell)
             else:
@@ -431,13 +421,13 @@ def ventas_generate_excel(df_dian, siigo_df):
     # Totals row
     total_row = len(siigo_df) + 2
     label_ci  = SIIGO_COLS.index("Código producto") + 1
-    label_cell = ws2.cell(row=total_row, column=label_ci, value="TOTAL")
+    label_cell = ws.cell(row=total_row, column=label_ci, value="TOTAL")
     _body_style(label_cell, bold=True)
     label_cell.fill = total_fill
 
     for ci in money_ci:
         col_letter = get_column_letter(ci)
-        cell = ws2.cell(row=total_row, column=ci)
+        cell = ws.cell(row=total_row, column=ci)
         cell.value = f"=SUM({col_letter}2:{col_letter}{total_row - 1})"
         _money(cell, bold=True)
         cell.fill = total_fill
@@ -496,16 +486,38 @@ def render_ventas(base_dir):
     st.dataframe(disp, use_container_width=True, hide_index=True)
 
     st.divider()
-    excel_bytes = ventas_generate_excel(df_filtrado, siigo_df)
     nombre_base = uploaded.name.rsplit(".", 1)[0]
-    st.download_button(
-        label="⬇️ Descargar Excel para Siigo",
-        data=excel_bytes,
-        file_name=f"{nombre_base}_siigo.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
-        type="primary",
-    )
+    chunks = [siigo_df.iloc[i:i + BATCH_SIZE] for i in range(0, len(siigo_df), BATCH_SIZE)]
+    n_chunks = len(chunks)
+
+    if n_chunks == 1:
+        excel_bytes = ventas_generate_excel(chunks[0])
+        st.download_button(
+            label="⬇️ Descargar Excel para Siigo",
+            data=excel_bytes,
+            file_name=f"{nombre_base}_siigo.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            type="primary",
+        )
+    else:
+        st.info(
+            f"{n_facturas:,} facturas → se generan **{n_chunks} archivos** "
+            f"de máximo {BATCH_SIZE} facturas cada uno (límite de Siigo Cloud)."
+        )
+        for i, chunk in enumerate(chunks, 1):
+            inicio = (i - 1) * BATCH_SIZE + 1
+            fin    = inicio + len(chunk) - 1
+            excel_bytes = ventas_generate_excel(chunk)
+            st.download_button(
+                label=f"⬇️ Archivo {i} de {n_chunks} — facturas {inicio} a {fin}",
+                data=excel_bytes,
+                file_name=f"{nombre_base}_siigo_parte{i}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                type="primary",
+                key=f"download_ventas_{i}",
+            )
 
 
 # ─────────────────────────────────────────────
