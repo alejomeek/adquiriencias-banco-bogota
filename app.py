@@ -37,9 +37,18 @@ RETEFUENTE_RATE = 1.5
 SIIGO_FIXED = {
     "Tipo de comprobante":   "FV",
     "Código producto":       "VENTAS",
-    "Identificación vendedor": "MARIA LUISA",
+    "Identificación vendedor": "MARIA LUISA MEEK",
     "Cantidad producto":     1,
     "Código forma de pago":  "CONTADO",
+}
+
+PREFIJO_TO_CENTRO = {
+    "FJE": "10600-1",
+    "FEA": "1000045-1",
+    "OVD": "1051553-1",
+    "FEB": "1001052-1",
+    "FEV": "1051013-1",
+    "FEQ": "1050011-1",
 }
 SIIGO_COLS = [
     "Tipo de comprobante", "Consecutivo", "Identificación tercero",
@@ -360,6 +369,10 @@ def ventas_process(df_dian):
     if c_estado:
         df = df[df[c_estado].str.contains("Aprobado", case=False, na=False)].reset_index(drop=True)
 
+    # Omit records with Prefijo "DNE"
+    if c_prefijo:
+        df = df[df[c_prefijo].str.strip().str.upper() != "DNE"].reset_index(drop=True)
+
     # Parse numeric columns
     for col in [c_iva, c_total]:
         if col:
@@ -380,7 +393,7 @@ def ventas_process(df_dian):
         siigo_row["Tipo de comprobante"]              = SIIGO_FIXED["Tipo de comprobante"]
         siigo_row["Consecutivo"]                      = folio
         siigo_row["Identificación tercero"]           = nit
-        siigo_row["Código centro/subcentro de costos"] = prefijo
+        siigo_row["Código centro/subcentro de costos"] = PREFIJO_TO_CENTRO.get(prefijo.strip().upper() if prefijo else "", prefijo)
         siigo_row["Fecha de elaboración"]             = fecha
         siigo_row["Código producto"]                  = SIIGO_FIXED["Código producto"]
         siigo_row["Identificación vendedor"]          = SIIGO_FIXED["Identificación vendedor"]
@@ -417,20 +430,6 @@ def ventas_generate_excel(siigo_df):
                 _money(cell)
             else:
                 _body_style(cell)
-
-    # Totals row
-    total_row = len(siigo_df) + 2
-    label_ci  = SIIGO_COLS.index("Código producto") + 1
-    label_cell = ws.cell(row=total_row, column=label_ci, value="TOTAL")
-    _body_style(label_cell, bold=True)
-    label_cell.fill = total_fill
-
-    for ci in money_ci:
-        col_letter = get_column_letter(ci)
-        cell = ws.cell(row=total_row, column=ci)
-        cell.value = f"=SUM({col_letter}2:{col_letter}{total_row - 1})"
-        _money(cell, bold=True)
-        cell.fill = total_fill
 
     buf = io.BytesIO()
     wb.save(buf)
