@@ -35,11 +35,11 @@ RETEFUENTE_RATE = 1.5
 
 # Ventas DIAN → Siigo
 SIIGO_FIXED = {
-    "Tipo de comprobante":   "FV",
-    "Código producto":       "VENTAS",
-    "Identificación vendedor": "MARIA LUISA MEEK",
+    "Tipo de comprobante":   1,
+    "Código producto":       1,
+    "Identificación vendedor": 1061695865,
     "Cantidad producto":     1,
-    "Código forma de pago":  "CONTADO",
+    "Código forma de pago":  1,
 }
 
 PREFIJO_TO_CENTRO = {
