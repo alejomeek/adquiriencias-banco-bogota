@@ -35,11 +35,10 @@ RETEFUENTE_RATE = 1.5
 
 # Ventas DIAN → Siigo
 SIIGO_FIXED = {
-    "Tipo de comprobante":   1,
-    "Código producto":       1,
+    "Tipo de comprobante":     1,
     "Identificación vendedor": 1061695865,
-    "Cantidad producto":     1,
-    "Código forma de pago":  1,
+    "Cantidad producto":       1,
+    "Código forma de pago":    1,
 }
 
 PREFIJO_TO_CENTRO = {
@@ -353,88 +352,199 @@ def ventas_load(file):
         st.error(f"Error leyendo el archivo: {e}")
         return None
 
+def _build_siigo_row(folio, prefijo, fecha, nit, iva, total, tipo):
+    """Build one Siigo row. tipo: 'gravada' | 'exenta'"""
+    valor_unitario = round(total - iva, 2)
+    centro = PREFIJO_TO_CENTRO.get(
+        str(prefijo).strip().upper() if prefijo else "",
+        str(prefijo) if prefijo else "",
+    )
+    cod_producto = 1 if tipo == "gravada" else 3
+    cod_impuesto = 1 if tipo == "gravada" else "0 - revisar en Siigo el codigo de impuesto exento"
+
+    row = {col: None for col in SIIGO_COLS}
+    row["Tipo de comprobante"]               = SIIGO_FIXED["Tipo de comprobante"]
+    row["Consecutivo"]                       = folio
+    row["Identificación tercero"]            = nit
+    row["Código centro/subcentro de costos"] = centro
+    row["Fecha de elaboración"]              = fecha
+    row["Código producto"]                   = cod_producto
+    row["Identificación vendedor"]           = SIIGO_FIXED["Identificación vendedor"]
+    row["Cantidad producto"]                 = SIIGO_FIXED["Cantidad producto"]
+    row["Valor unitario"]                    = valor_unitario
+    row["Código impuesto cargo"]             = cod_impuesto
+    row["Código forma de pago"]              = SIIGO_FIXED["Código forma de pago"]
+    row["Valor Forma de Pago"]               = total
+    return row
+
 def ventas_process(df_dian):
     cols = df_dian.columns.tolist()
+    c_folio   = find_col(cols, "Folio")
+    c_prefijo = find_col(cols, "Prefijo")
+    c_fecha   = find_col(cols, "Fecha Emisión", "Fecha Emision")
+    c_nit     = find_col(cols, "NIT Receptor")
+    c_iva     = find_col(cols, "IVA")
+    c_total   = find_col(cols, "Total")
+    c_estado  = find_col(cols, "Estado")
 
-    c_folio    = find_col(cols, "Folio")
-    c_prefijo  = find_col(cols, "Prefijo")
-    c_fecha    = find_col(cols, "Fecha Emisión", "Fecha Emision")
-    c_nit      = find_col(cols, "NIT Receptor")
-    c_iva      = find_col(cols, "IVA")
-    c_total    = find_col(cols, "Total")
-    c_estado   = find_col(cols, "Estado")
-
-    # Filter only approved records
     df = df_dian.copy()
+
+    # Filter: only approved
     if c_estado:
         df = df[df[c_estado].str.contains("Aprobado", case=False, na=False)].reset_index(drop=True)
 
-    # Omit records with Prefijo "DNE"
+    # Filter: omit DNE
     if c_prefijo:
         df = df[df[c_prefijo].str.strip().str.upper() != "DNE"].reset_index(drop=True)
 
-    # Parse numeric columns
+    # Parse numeric
     for col in [c_iva, c_total]:
         if col:
             df[col] = df[col].apply(parse_currency)
 
-    # Build Siigo output
-    rows = []
-    for _, row in df.iterrows():
-        folio   = row[c_folio]   if c_folio   else ""
-        prefijo = row[c_prefijo] if c_prefijo else ""
-        fecha   = row[c_fecha]   if c_fecha   else ""
-        nit     = row[c_nit]     if c_nit     else ""
-        iva     = float(row[c_iva])   if c_iva   else 0.0
-        total   = float(row[c_total]) if c_total else 0.0
-        valor_unitario = round(total - iva, 2)
+    # Classify: gravada / exenta / mixta
+    # CC1 = base gravable implícita = IVA × 100/19
+    # CC2 = IVA + CC1 − Total  →  0 si 100% gravada, −base_exenta si hay exentos
+    df["_cc1"] = df[c_iva] * 100.0 / 19.0
+    df["_cc2"] = df[c_iva] + df["_cc1"] - df[c_total]
 
-        siigo_row = {col: None for col in SIIGO_COLS}
-        siigo_row["Tipo de comprobante"]              = SIIGO_FIXED["Tipo de comprobante"]
-        siigo_row["Consecutivo"]                      = folio
-        siigo_row["Identificación tercero"]           = nit
-        siigo_row["Código centro/subcentro de costos"] = PREFIJO_TO_CENTRO.get(prefijo.strip().upper() if prefijo else "", prefijo)
-        siigo_row["Fecha de elaboración"]             = fecha
-        siigo_row["Código producto"]                  = SIIGO_FIXED["Código producto"]
-        siigo_row["Identificación vendedor"]          = SIIGO_FIXED["Identificación vendedor"]
-        siigo_row["Cantidad producto"]                = SIIGO_FIXED["Cantidad producto"]
-        siigo_row["Valor unitario"]                   = valor_unitario
-        siigo_row["Código forma de pago"]             = SIIGO_FIXED["Código forma de pago"]
-        siigo_row["Valor Forma de Pago"]              = total
-        rows.append(siigo_row)
+    def _classify(row):
+        if abs(row["_cc2"]) < 1.0:   # diferencia < $1 = error de redondeo → gravada pura
+            return "gravada"
+        if abs(row[c_iva]) < 0.01:   # sin IVA → exenta pura
+            return "exenta"
+        return "mixta"                # IVA > 0 y CC2 significativo → productos mixtos
 
-    siigo_df = pd.DataFrame(rows, columns=SIIGO_COLS)
-    return df, siigo_df
+    df["_tipo"] = df.apply(_classify, axis=1)
 
-BATCH_SIZE = 500
+    raw_cols       = [c for c in df.columns if not c.startswith("_")]
+    df_gravadas    = df[df["_tipo"] == "gravada"][raw_cols].copy()
+    df_exentas     = df[df["_tipo"] == "exenta"][raw_cols].copy()
+    df_mixtas      = df[df["_tipo"] == "mixta"][raw_cols].copy()
+    df_mixtas_full = df[df["_tipo"] == "mixta"].copy()  # incluye columnas internas
 
-def ventas_generate_excel(siigo_df):
+    siigo_gravable = []
+    siigo_exentas  = []
+
+    def _vals(row):
+        return (
+            str(row[c_folio])   if c_folio   else "",
+            row[c_prefijo]      if c_prefijo else "",
+            row[c_fecha]        if c_fecha   else "",
+            row[c_nit]          if c_nit     else "",
+            float(row[c_iva])   if c_iva     else 0.0,
+            float(row[c_total]) if c_total   else 0.0,
+        )
+
+    # Gravadas puras → Siigo
+    for _, row in df_gravadas.iterrows():
+        folio, prefijo, fecha, nit, iva, total = _vals(row)
+        siigo_gravable.append(_build_siigo_row(folio, prefijo, fecha, nit, iva, total, "gravada"))
+
+    # Exentas puras → Siigo
+    for _, row in df_exentas.iterrows():
+        folio, prefijo, fecha, nit, iva, total = _vals(row)
+        siigo_exentas.append(_build_siigo_row(folio, prefijo, fecha, nit, iva, total, "exenta"))
+
+    # Mixtas → split en dos filas Siigo + filas de lógica
+    logica_rows = []
+    for _, row in df_mixtas_full.iterrows():
+        folio, prefijo, fecha, nit, iva, total_orig = _vals(row)
+        total_grav = round(row["_cc1"], 2)          # base gravable pura
+        total_exen = round(total_orig - total_grav, 2)  # resto exento
+
+        # Fila de lógica: copia la fila original con overrides puntuales
+        def _logica_row(tipo_label, iva_val=None, total_val=None, folio_val=None):
+            d = {"Tipo": tipo_label}
+            for col in raw_cols:
+                d[col] = row[col]
+            if iva_val   is not None and c_iva:   d[c_iva]   = iva_val
+            if total_val is not None and c_total: d[c_total] = total_val
+            if folio_val is not None and c_folio: d[c_folio] = folio_val
+            return d
+
+        logica_rows.append(_logica_row("Original"))
+        logica_rows.append(_logica_row("Gravada", total_val=total_grav))
+        logica_rows.append(_logica_row("Exenta",  iva_val=0.0, total_val=total_exen, folio_val=folio + "E"))
+
+        # Filas Siigo del split
+        siigo_gravable.append(_build_siigo_row(folio,       prefijo, fecha, nit, iva,  total_grav, "gravada"))
+        siigo_exentas.append( _build_siigo_row(folio + "E", prefijo, fecha, nit, 0.0,  total_exen, "exenta"))
+
+    siigo_gravable_df = pd.DataFrame(siigo_gravable, columns=SIIGO_COLS) if siigo_gravable else pd.DataFrame(columns=SIIGO_COLS)
+    siigo_exentas_df  = pd.DataFrame(siigo_exentas,  columns=SIIGO_COLS) if siigo_exentas  else pd.DataFrame(columns=SIIGO_COLS)
+    logica_cols       = ["Tipo"] + raw_cols
+    logica_mixtas_df  = pd.DataFrame(logica_rows, columns=logica_cols) if logica_rows else pd.DataFrame(columns=logica_cols)
+
+    return df_gravadas, df_exentas, df_mixtas, siigo_gravable_df, siigo_exentas_df, logica_mixtas_df
+
+
+def ventas_generate_excel(df_dian_raw, df_gravadas, df_exentas, df_mixtas,
+                          siigo_gravable_df, siigo_exentas_df, logica_mixtas_df):
     wb = Workbook()
-    total_fill = PatternFill("solid", start_color=BLUE_LIGHT, end_color=BLUE_LIGHT)
-
-    ws = wb.active
-    ws.title = "ventas_siigo"
-    ws.freeze_panes = "A2"
-    for ci, h in enumerate(SIIGO_COLS, 1):
-        _header_style(ws.cell(row=1, column=ci, value=h))
-        ws.column_dimensions[get_column_letter(ci)].width = max(len(h) + 2, 16)
+    green_fill  = PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE")
+    orange_fill = PatternFill("solid", start_color="FFEB9C", end_color="FFEB9C")
 
     money_ci = {SIIGO_COLS.index("Valor unitario") + 1,
                 SIIGO_COLS.index("Valor Forma de Pago") + 1}
 
-    for ri, row in enumerate(siigo_df.itertuples(index=False), 2):
-        for ci in range(1, len(SIIGO_COLS) + 1):
-            val = row[ci - 1]
-            cell = ws.cell(row=ri, column=ci, value=val)
-            if ci in money_ci and val is not None:
-                _money(cell)
-            else:
-                _body_style(cell)
+    def _write_dian_sheet(ws, df):
+        ws.freeze_panes = "A2"
+        headers = df.columns.tolist()
+        for ci, h in enumerate(headers, 1):
+            _header_style(ws.cell(row=1, column=ci, value=h))
+            ws.column_dimensions[get_column_letter(ci)].width = max(len(str(h)) + 2, 14)
+        for ri, row_data in enumerate(df.itertuples(index=False), 2):
+            for ci, val in enumerate(row_data, 1):
+                _body_style(ws.cell(row=ri, column=ci, value=val))
+
+    def _write_siigo_sheet(ws, df):
+        ws.freeze_panes = "A2"
+        for ci, h in enumerate(SIIGO_COLS, 1):
+            _header_style(ws.cell(row=1, column=ci, value=h))
+            ws.column_dimensions[get_column_letter(ci)].width = max(len(h) + 2, 16)
+        for ri, row_data in enumerate(df.itertuples(index=False), 2):
+            for ci in range(1, len(SIIGO_COLS) + 1):
+                val = row_data[ci - 1]
+                cell = ws.cell(row=ri, column=ci, value=val)
+                if ci in money_ci and val is not None:
+                    _money(cell)
+                else:
+                    _body_style(cell)
+
+    # Hoja 1: data_cruda_dian
+    ws1 = wb.active
+    ws1.title = "data_cruda_dian"
+    _write_dian_sheet(ws1, df_dian_raw)
+
+    # Hoja 2: exentas (formato Siigo)
+    ws2 = wb.create_sheet("exentas")
+    _write_siigo_sheet(ws2, siigo_exentas_df)
+
+    # Hoja 3: gravable (formato Siigo)
+    ws3 = wb.create_sheet("gravable")
+    _write_siigo_sheet(ws3, siigo_gravable_df)
+
+    # Hoja 4: mixtas (datos crudos DIAN)
+    ws4 = wb.create_sheet("mixtas")
+    _write_dian_sheet(ws4, df_mixtas)
+
+    # Hoja 5: logica-mixtas (Original + Gravada + Exenta por cada mixta)
+    ws5 = wb.create_sheet("logica-mixtas")
+    _write_dian_sheet(ws5, logica_mixtas_df)
+    n_cols = len(logica_mixtas_df.columns)
+    for ri in range(2, ws5.max_row + 1):
+        tipo_val = ws5.cell(row=ri, column=1).value
+        fill = green_fill if tipo_val == "Gravada" else orange_fill if tipo_val == "Exenta" else None
+        if fill:
+            for ci in range(1, n_cols + 1):
+                ws5.cell(row=ri, column=ci).fill = fill
 
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
     return buf.read()
+
 
 def render_ventas(base_dir):
     logo_juga = os.path.join(base_dir, "logo_transparente.png")
@@ -457,66 +567,61 @@ def render_ventas(base_dir):
     if df_dian is None:
         return
 
-    df_filtrado, siigo_df = ventas_process(df_dian)
+    df_gravadas, df_exentas, df_mixtas, siigo_gravable_df, siigo_exentas_df, logica_mixtas_df = ventas_process(df_dian)
 
-    # Metrics
-    n_facturas  = len(siigo_df)
-    total_ventas = siigo_df["Valor Forma de Pago"].apply(parse_currency).sum()
-    total_base   = siigo_df["Valor unitario"].apply(parse_currency).sum()
-    total_iva    = total_ventas - total_base
+    # Métricas
+    n_grav_puras = len(df_gravadas)
+    n_exen_puras = len(df_exentas)
+    n_mixtas     = len(df_mixtas)
+    n_siigo_grav = len(siigo_gravable_df)
+    n_siigo_exen = len(siigo_exentas_df)
+    total_gravable = siigo_gravable_df["Valor Forma de Pago"].apply(parse_currency).sum()
+    total_exento   = siigo_exentas_df["Valor Forma de Pago"].apply(parse_currency).sum()
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Facturas",         f"{n_facturas:,}")
-    c2.metric("Total con IVA",    f"${total_ventas:,.0f}")
-    c3.metric("Base sin IVA",     f"${total_base:,.0f}")
-    c4.metric("IVA",              f"${total_iva:,.0f}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Facturas 100% Gravadas", f"{n_grav_puras:,}")
+    c2.metric("Facturas 100% Exentas",  f"{n_exen_puras:,}")
+    c3.metric("Facturas Mixtas",        f"{n_mixtas:,}")
+
+    c4, c5, c6 = st.columns(3)
+    c4.metric("Filas Siigo Gravable", f"{n_siigo_grav:,}")
+    c5.metric("Filas Siigo Exento",   f"{n_siigo_exen:,}")
+    c6.metric("Total General",        f"${(total_gravable + total_exento):,.0f}")
     st.divider()
 
-    # Display key columns only
-    st.subheader("Vista previa — Ventas para Siigo")
+    # Vista previa
     display_cols = [
-        "Tipo de comprobante", "Consecutivo", "Identificación tercero",
-        "Código centro/subcentro de costos", "Fecha de elaboración",
+        "Consecutivo", "Código centro/subcentro de costos",
+        "Fecha de elaboración", "Código producto",
         "Valor unitario", "Valor Forma de Pago",
     ]
-    disp = siigo_df[display_cols].copy()
-    disp["Valor unitario"]      = disp["Valor unitario"].apply(lambda x: f"${float(x):,.2f}" if x is not None else "")
-    disp["Valor Forma de Pago"] = disp["Valor Forma de Pago"].apply(lambda x: f"${float(x):,.2f}" if x is not None else "")
-    st.dataframe(disp, use_container_width=True, hide_index=True)
+
+    def _fmt(df):
+        disp = df[display_cols].copy()
+        disp["Valor unitario"]      = disp["Valor unitario"].apply(lambda x: f"${float(x):,.2f}" if x is not None else "")
+        disp["Valor Forma de Pago"] = disp["Valor Forma de Pago"].apply(lambda x: f"${float(x):,.2f}" if x is not None else "")
+        return disp
+
+    with st.expander(f"Ver Gravables ({n_siigo_grav} filas Siigo)", expanded=False):
+        st.dataframe(_fmt(siigo_gravable_df), use_container_width=True, hide_index=True)
+
+    with st.expander(f"Ver Exentas ({n_siigo_exen} filas Siigo)", expanded=False):
+        st.dataframe(_fmt(siigo_exentas_df), use_container_width=True, hide_index=True)
 
     st.divider()
     nombre_base = uploaded.name.rsplit(".", 1)[0]
-    chunks = [siigo_df.iloc[i:i + BATCH_SIZE] for i in range(0, len(siigo_df), BATCH_SIZE)]
-    n_chunks = len(chunks)
-
-    if n_chunks == 1:
-        excel_bytes = ventas_generate_excel(chunks[0])
-        st.download_button(
-            label="⬇️ Descargar Excel para Siigo",
-            data=excel_bytes,
-            file_name=f"{nombre_base}_siigo.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-            type="primary",
-        )
-    else:
-        st.info(
-            f"{n_facturas:,} facturas → se generan **{n_chunks} archivos** "
-            f"de máximo {BATCH_SIZE} facturas cada uno (límite de Siigo Cloud)."
-        )
-        for i, chunk in enumerate(chunks, 1):
-            inicio = (i - 1) * BATCH_SIZE + 1
-            fin    = inicio + len(chunk) - 1
-            excel_bytes = ventas_generate_excel(chunk)
-            st.download_button(
-                label=f"⬇️ Archivo {i} de {n_chunks} — facturas {inicio} a {fin}",
-                data=excel_bytes,
-                file_name=f"{nombre_base}_siigo_parte{i}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
-                type="primary",
-                key=f"download_ventas_{i}",
-            )
+    excel_bytes = ventas_generate_excel(
+        df_dian, df_gravadas, df_exentas, df_mixtas,
+        siigo_gravable_df, siigo_exentas_df, logica_mixtas_df,
+    )
+    st.download_button(
+        label="⬇️ Descargar Excel (5 hojas)",
+        data=excel_bytes,
+        file_name=f"{nombre_base}_siigo.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+        type="primary",
+    )
 
 
 # ─────────────────────────────────────────────
